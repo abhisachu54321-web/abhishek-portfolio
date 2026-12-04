@@ -1,87 +1,130 @@
 import * as THREE from 'three';
 import { HeroObject } from './heroObject.js';
 import { Particles } from './particles.js';
+import { createStudioEnvironment, createBrushedMetalMaps } from './studioEnv.js';
 
-// Hand-tuned shader palette — disable color management so the hex values we
-// picked land on screen exactly as written (no double sRGB transforms).
-THREE.ColorManagement.enabled = false;
+THREE.ColorManagement.enabled = true;
 
 /**
- * Stage — owns the ONE WebGL context for the whole site.
+ * Stage — Demand-Rendered WebGL Stage for the Hero Sculpture.
  *
- * Frame-loop discipline:
- *  - single rAF, delta-time clamped (spikes from tab switches ignored)
- *  - all animation is time/derivative based → identical motion on any Hz
- *  - damped (exponential) mouse parallax + scroll → butter, no springs
- *  - hard sleep when: tab hidden, window blurred, or hero scrolled away
- *  - adaptive DPR driven by PerformanceManager
+ * Performance discipline:
+ *  - Single forward pass (no shadow maps, no multi-pass transmission, no post-processing)
+ *  - Demand-driven rAF: wakes immediately on pointer, touch, scroll, or resize,
+ *    and sleeps cleanly at 0% GPU/CPU once settled at its resting pose
+ *  - Hard pause when tab is hidden or hero is scrolled off-screen
+ *  - Adaptive DPR and tier-scaled geometry via PerformanceManager
  */
 export class Stage {
   #onResize;
   #onPointerMove;
+  #onPointerDown;
+  #onPointerUp;
+  #onPointerLeave;
   #onTouchMove;
+  #onTouchEnd;
   #onVisibility;
   #onBlur;
   #onFocus;
+  #onContextLost;
+  #onContextRestored;
+  #onReducedMotion;
+  #motionQuery;
 
   /**
    * @param {HTMLCanvasElement} canvas
    * @param {import('../core/perf.js').PerformanceManager} perf
    */
   constructor(canvas, perf) {
+    if (!canvas) {
+      throw new Error('Missing #gl canvas element.');
+    }
+
     this.perf = perf;
     this.canvas = canvas;
 
     this.renderer = new THREE.WebGLRenderer({
       canvas,
-      // MSAA everywhere except the true low tier — alias jaggies on the
-      // blob silhouette were the main mobile sharpness complaint. On
-      // retina/high-DPR screens AA is almost free compared to resolution.
       antialias: perf.tier !== 'low',
       alpha: true,
       stencil: false,
       powerPreference: 'high-performance',
     });
-    this.renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.18;
     this.renderer.setClearColor(0x000000, 0);
     this.renderer.setPixelRatio(perf.dpr);
 
     this.scene = new THREE.Scene();
-    this.camera = new THREE.PerspectiveCamera(38, 1, 0.1, 40);
-    this.camera.position.set(0, 0.1, 7.2);
+    this.camera = new THREE.PerspectiveCamera(37, 1, 0.1, 40);
+    this.camera.position.set(0, 0.1, 6.9);
 
-    this.hero = new HeroObject(perf, 0x8b5cf6);
+    this.studioEnv = createStudioEnvironment(this.renderer, '#8b5cf6');
+    this.scene.environment = this.studioEnv.envMap;
+    this.brushedMaps = perf.tier === 'low'
+      ? null
+      : createBrushedMetalMaps(this.renderer.capabilities.getMaxAnisotropy());
+
+    this.#setupLights();
+
+    this.hero = new HeroObject(perf, 0x8b5cf6, this.brushedMaps);
     this.dust = new Particles(perf, 0x8b5cf6);
     this.scene.add(this.hero, this.dust);
 
-    // Smoothed inputs (targets set by listeners, values damped per-frame)
     this.pointer = { x: 0, y: 0, tx: 0, ty: 0 };
+    this._pointerActive = false;
     this.scroll = { p: 0, target: 0 };
 
     this.clock = new THREE.Clock();
-    this.elapsed = 0;          // shader time — advances only while animating
+    this.elapsed = 0;
     this._running = false;
-    this._visible = true;      // hero region on screen
-    this._inFocus = true;      // tab visible & window focused
+    this._visible = true;
+    this._pageVisible = !document.hidden;
+    this._contextLost = false;
     this._rafId = 0;
     this._resizeQueued = false;
-    this._introBoost = 1;      // extra bloom of scale during the intro reveal
+    this._baseCameraZ = 6.9;
+    this._baseLookY = 0;
 
-    this.onFirstFrame = null;  // set by main.js — released the preloader
+    this.onFirstFrame = null;
+    this._firstFramePainted = false;
 
     this.#bindEvents();
     this.#resize();
-    this.start();
   }
 
-  /** Called by the scroll system with 0..1 progress of the hero leaving. */
-  setScrollProgress(p) { this.scroll.target = p; }
+  /** Pre-compiles shaders asynchronously before the first render when supported. */
+  async prepare() {
+    if (typeof this.renderer.compileAsync === 'function') {
+      try {
+        await this.renderer.compileAsync(this.scene, this.camera);
+      } catch {
+        // Fallback to synchronous compile on first render
+      }
+    }
+    this.requestRender();
+  }
 
-  start() {
-    if (this._running) return;
+  /** Called by scroll handler with 0..1 progress of hero leaving viewport. */
+  setScrollProgress(p) {
+    if (Math.abs(this.scroll.target - p) > 1e-4) {
+      this.scroll.target = p;
+      this.requestRender();
+    }
+  }
+
+  /** Wakes the demand-driven render loop if visible and active. */
+  requestRender() {
+    if (this._running || this._contextLost || !this._visible || !this._pageVisible) return;
     this._running = true;
     this.clock.start();
+    this.clock.getDelta(); // discard idle sleep interval so dt starts fresh
     this._rafId = requestAnimationFrame(this.#tick);
+  }
+
+  start() {
+    this.requestRender();
   }
 
   stop() {
@@ -92,74 +135,181 @@ export class Stage {
 
   setHeroVisible(visible) {
     this._visible = visible;
-    // Fade the (now frozen) canvas out so no stale frame lingers behind
-    // content sections; the loop hard-stops immediately → 0% GPU/CPU.
     this.canvas.classList.toggle('is-dimmed', !visible);
-    this.#syncPower();
+    if (visible) this.requestRender();
+    else this.stop();
   }
 
   dispose() {
     this.stop();
     window.removeEventListener('resize', this.#onResize);
+    window.removeEventListener('orientationchange', this.#onResize);
     window.removeEventListener('pointermove', this.#onPointerMove);
+    window.removeEventListener('pointerdown', this.#onPointerDown);
+    window.removeEventListener('pointerup', this.#onPointerUp);
+    window.removeEventListener('pointercancel', this.#onPointerUp);
+    document.removeEventListener('mouseleave', this.#onPointerLeave);
+    window.removeEventListener('touchstart', this.#onTouchMove);
+    window.removeEventListener('touchmove', this.#onTouchMove);
+    window.removeEventListener('touchend', this.#onTouchEnd);
+    window.removeEventListener('touchcancel', this.#onTouchEnd);
     document.removeEventListener('visibilitychange', this.#onVisibility);
     window.removeEventListener('blur', this.#onBlur);
     window.removeEventListener('focus', this.#onFocus);
+    this.canvas.removeEventListener('webglcontextlost', this.#onContextLost);
+    this.canvas.removeEventListener('webglcontextrestored', this.#onContextRestored);
+    this.#motionQuery?.removeEventListener?.('change', this.#onReducedMotion);
+    this.io?.disconnect();
+
     this.hero.dispose();
     this.dust.dispose();
+    this.studioEnv.dispose();
+    this.brushedMaps?.dispose();
     this.renderer.dispose();
     this.renderer.forceContextLoss?.();
   }
 
   /* ------------------------------------------------------------ */
 
+  #setupLights() {
+    const keyLight = new THREE.DirectionalLight(0xf6f7ff, 2.45);
+    keyLight.position.set(4.6, 6.4, 5.2);
+
+    const rimLight = new THREE.DirectionalLight(0x8b5cf6, 1.9);
+    rimLight.position.set(-5.2, 2.4, -4.6);
+
+    const fillLight = new THREE.HemisphereLight(0xdce0f5, 0x161422, 0.45);
+
+    this.pointerLight = new THREE.PointLight(0xc4b5fd, 1.7, 11, 1.8);
+    this.pointerLight.position.set(1.2, 0.8, 3.6);
+
+    this.scene.add(keyLight, rimLight, fillLight, this.pointerLight);
+  }
+
+  #setPointerNormalized(clientX, clientY) {
+    const w = window.innerWidth || 1;
+    const h = window.innerHeight || 1;
+    this.pointer.tx = Math.max(-1, Math.min(1, (clientX / w) * 2 - 1));
+    this.pointer.ty = Math.max(-1, Math.min(1, -((clientY / h) * 2 - 1)));
+    this._pointerActive = true;
+    this.requestRender();
+  }
+
+  #releasePointer() {
+    if (!this._pointerActive) return;
+    this._pointerActive = false;
+    this.requestRender();
+  }
+
   #bindEvents() {
     this.#onResize = () => {
       if (this._resizeQueued) return;
-      this._resizeQueued = true; // coalesce to one resize per frame
-      requestAnimationFrame(() => { this.#resize(); this._resizeQueued = false; });
+      this._resizeQueued = true;
+      requestAnimationFrame(() => {
+        this.#resize();
+        this._resizeQueued = false;
+        this.requestRender();
+      });
     };
+
     this.#onPointerMove = (e) => {
-      this.pointer.tx = (e.clientX / window.innerWidth) * 2 - 1;
-      this.pointer.ty = -((e.clientY / window.innerHeight) * 2 - 1);
+      if (e.pointerType === 'touch') {
+        if (this._pointerActive) this.#setPointerNormalized(e.clientX, e.clientY);
+        return;
+      }
+      this.#setPointerNormalized(e.clientX, e.clientY);
     };
-    // During native touch scrolling the browser cancels the pointer stream;
-    // a passive touch listener keeps the parallax fed mid-scroll without
-    // ever blocking the scroll itself.
+
+    this.#onPointerDown = (e) => {
+      this.#setPointerNormalized(e.clientX, e.clientY);
+    };
+
+    this.#onPointerUp = (e) => {
+      if (e.pointerType === 'touch') this.#releasePointer();
+    };
+
+    this.#onPointerLeave = () => {
+      this.#releasePointer();
+    };
+
     this.#onTouchMove = (e) => {
       const t = e.touches[0];
       if (!t) return;
-      this.pointer.tx = (t.clientX / window.innerWidth) * 2 - 1;
-      this.pointer.ty = -((t.clientY / window.innerHeight) * 2 - 1);
+      this.#setPointerNormalized(t.clientX, t.clientY);
     };
+
+    this.#onTouchEnd = (e) => {
+      if (!e.touches || e.touches.length === 0) {
+        this.#releasePointer();
+      }
+    };
+
     this.#onVisibility = () => {
-      this._inFocus = !document.hidden && document.hasFocus();
-      this.#syncPower();
+      this._pageVisible = !document.hidden;
+      if (document.hidden) {
+        this.#releasePointer();
+        this.stop();
+      } else {
+        this.requestRender();
+      }
     };
-    this.#onBlur = () => { this._inFocus = false; this.#syncPower(); };
+
+    this.#onBlur = () => {
+      this.#releasePointer();
+    };
+
     this.#onFocus = () => {
       if (document.hidden) return;
-      this._inFocus = true;
-      this.#syncPower();
+      this._pageVisible = true;
+      this.requestRender();
+    };
+
+    this.#onContextLost = (e) => {
+      e.preventDefault();
+      this._contextLost = true;
+      this.stop();
+      document.documentElement.classList.add('no-webgl');
+    };
+
+    this.#onContextRestored = () => {
+      this._contextLost = false;
+      document.documentElement.classList.remove('no-webgl');
+      this.requestRender();
+    };
+
+    this.#motionQuery = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+    this.#onReducedMotion = (e) => {
+      this.perf.reducedMotion = e.matches;
+      this.hero.reducedMotion = e.matches;
+      this.dust.reducedMotion = e.matches;
+      this.requestRender();
     };
 
     window.addEventListener('resize', this.#onResize, { passive: true });
     window.addEventListener('orientationchange', this.#onResize, { passive: true });
     window.addEventListener('pointermove', this.#onPointerMove, { passive: true });
+    window.addEventListener('pointerdown', this.#onPointerDown, { passive: true });
+    window.addEventListener('pointerup', this.#onPointerUp, { passive: true });
+    window.addEventListener('pointercancel', this.#onPointerUp, { passive: true });
+    document.addEventListener('mouseleave', this.#onPointerLeave, { passive: true });
     window.addEventListener('touchstart', this.#onTouchMove, { passive: true });
     window.addEventListener('touchmove', this.#onTouchMove, { passive: true });
+    window.addEventListener('touchend', this.#onTouchEnd, { passive: true });
+    window.addEventListener('touchcancel', this.#onTouchEnd, { passive: true });
     document.addEventListener('visibilitychange', this.#onVisibility);
     window.addEventListener('blur', this.#onBlur);
     window.addEventListener('focus', this.#onFocus);
+    this.canvas.addEventListener('webglcontextlost', this.#onContextLost);
+    this.canvas.addEventListener('webglcontextrestored', this.#onContextRestored);
+    this.#motionQuery?.addEventListener?.('change', this.#onReducedMotion);
 
-    // Adaptive DPR: PerformanceManager re-targets, we only apply it.
     this.perf.onDprChange((dpr) => {
       this.renderer.setPixelRatio(dpr);
       this.dust.setPixelRatio(dpr);
       this.#resize();
+      this.requestRender();
     });
 
-    // Wake the loop when the hero scrolls back into view.
     this.io = new IntersectionObserver(
       ([entry]) => this.setHeroVisible(entry.isIntersecting),
       { rootMargin: '35% 0px 35% 0px' },
@@ -168,71 +318,94 @@ export class Stage {
     if (heroEl) this.io.observe(heroEl);
   }
 
-  #syncPower() {
-    const shouldRender = this._visible && this._inFocus;
-    if (shouldRender) this.start();
-    else this.stop(); // rAF fully cancelled → GPU + CPU idle at ~0
-  }
-
   #resize() {
-    const w = window.innerWidth;
-    const h = window.innerHeight;
+    const w = window.innerWidth || 1;
+    const h = window.innerHeight || 1;
+    const aspect = w / h;
     this.renderer.setSize(w, h, false);
-    this.camera.aspect = w / h;
-    // Nudge the object off-center less aggressively on narrow screens.
-    const narrow = w / h < 0.9;
-    this.hero.blob.position.x = narrow ? 0 : 1.15;
-    this.hero.shell.position.x = this.hero.blob.position.x;
-    this.camera.position.z = narrow ? 9.2 : 7.2;
+    this.camera.aspect = aspect;
+
+    const narrow = aspect < 0.9;
+    this.hero.setLayout(narrow, aspect);
+
+    if (narrow) {
+      this._baseCameraZ = aspect < 0.62 ? 10.6 : 8.8;
+      this._baseLookY = aspect < 0.65 ? 0.32 : 0.18;
+    } else {
+      this._baseCameraZ = 7.0;
+      this._baseLookY = 0.04;
+    }
+
+    this.camera.position.z = this._baseCameraZ;
     this.camera.updateProjectionMatrix();
   }
 
   #tick = () => {
     if (!this._running) return;
-    this._rafId = requestAnimationFrame(this.#tick);
 
-    const dt = Math.min(this.clock.getDelta(), 0.1); // hard clamp spikes
+    const dt = Math.min(this.clock.getDelta(), 0.08);
     this.perf.update(dt);
     this.elapsed += dt;
 
-    // Frame-rate independent exponential damping (≈240 Hz, feels identical):
     const damp = (lambda) => 1 - Math.exp(-lambda * dt);
     const p = this.pointer;
-    p.x += (p.tx - p.x) * damp(4.2);
-    p.y += (p.ty - p.y) * damp(4.2);
-    this.scroll.p += (this.scroll.target - this.scroll.p) * damp(3.4);
+    const targetX = this._pointerActive ? p.tx : 0;
+    const targetY = this._pointerActive ? p.ty : 0;
+    const pointerLambda = this._pointerActive ? 5.6 : 4.2;
+    const pointerDamp = damp(pointerLambda);
+
+    const dx = targetX - p.x;
+    const dy = targetY - p.y;
+    p.x += dx * pointerDamp;
+    p.y += dy * pointerDamp;
+
+    const ds = this.scroll.target - this.scroll.p;
+    this.scroll.p += ds * damp(3.6);
 
     const t = this.elapsed;
-    this.hero.update(t, dt);
-    this.dust.update(t, dt);
-
-    // Whole-scene tilt toward the pointer (mouse or touch) — the object
-    // "acknowledges" input while the camera parallax stays subtle.
-    this.hero.rotation.y += (p.x * 0.15 - this.hero.rotation.y) * damp(3.6);
-    this.hero.rotation.x += (-p.y * 0.09 - this.hero.rotation.x) * damp(3.6);
-
-    // Section-connection: particles gently thin out as the hero leaves —
-    // the transition out of the hero reads as one continuous breath.
-    this.dust.material.uniforms.uOpacity.value = 1 - this.scroll.p * 0.55;
-
-    // Camera drift from pointer (parallax), scroll pushes past the object.
     const sp = this.scroll.p;
-    this.camera.position.x = p.x * 0.34;
-    this.camera.position.y = 0.1 + p.y * 0.22 - sp * 1.9;
-    this.camera.position.z = (window.innerWidth / window.innerHeight < 0.9 ? 9.2 : 7.2) - sp * 1.1;
-    this.camera.lookAt(this.hero.blob.position.x * 0.72, -sp * 0.6, 0);
+    const inputScale = this.perf.reducedMotion ? 0.14 : 1;
 
-    // Scroll also gently expands the form before we leave it.
-    this.hero.blob.rotation.x = sp * 0.65;
-    const scale = 1 - sp * 0.18;
-    this.hero.blob.scale.setScalar(scale * this._introBoost);
-    this.hero.shell.rotation.z = sp * 0.4;
+    this.hero.setScrollProgress(sp);
+    const heroMoving = this.hero.update(t ? dt : 0.016, p.x, p.y, damp(4.2));
+    this.dust.update(t, dt, p.x, p.y);
+
+    const anchorX = this.hero.anchorX;
+    this.pointerLight.position.x = anchorX + p.x * 2.4 * inputScale;
+    this.pointerLight.position.y = 0.6 + p.y * 1.8 * inputScale;
+
+    this.dust.material.uniforms.uOpacity.value = 1 - sp * 0.55;
+
+    this.camera.position.x = p.x * 0.28 * inputScale;
+    this.camera.position.y = 0.1 + p.y * 0.18 * inputScale - sp * 1.85;
+    this.camera.position.z = this._baseCameraZ - sp * 1.05;
+    this.camera.lookAt(anchorX * 0.62, this._baseLookY - sp * 0.55, 0);
 
     this.renderer.render(this.scene, this.camera);
 
-    if (this.onFirstFrame) {
-      this.onFirstFrame();
+    if (!this._firstFramePainted) {
+      this._firstFramePainted = true;
+      this.canvas.classList.add('is-ready');
+      document.documentElement.classList.add('webgl-ready');
+      this.onFirstFrame?.();
       this.onFirstFrame = null;
+    }
+
+    // Demand-driven sleep: stop rAF once pointer, scroll, and sculpture settle.
+    const stillAnimating =
+      this._pointerActive ||
+      heroMoving ||
+      Math.abs(dx) > 0.0005 ||
+      Math.abs(dy) > 0.0005 ||
+      Math.abs(ds) > 0.0005;
+
+    if (stillAnimating) {
+      this._rafId = requestAnimationFrame(this.#tick);
+    } else {
+      p.x = targetX;
+      p.y = targetY;
+      this.scroll.p = this.scroll.target;
+      this._running = false;
     }
   };
 }

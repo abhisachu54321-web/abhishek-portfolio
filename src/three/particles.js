@@ -11,8 +11,8 @@ import * as THREE from 'three';
  * - Additive blending into a near-black background, depthWrite off.
  */
 
-const MAX_COUNT = 1600;
-const COUNT = { high: 1600, medium: 900, low: 420 };
+const MAX_COUNT = 540;
+const COUNT = { high: 540, medium: 320, low: 140 };
 
 const VERT = /* glsl */ `
 uniform float uTime;
@@ -45,9 +45,11 @@ void main() {
   float d = distance(gl_PointCoord, vec2(0.5));
   float alpha = smoothstep(0.5, 0.06, d) * vFade;
   if (alpha < 0.004) discard;             // skip fully-invisible fragments
-  // Mostly dim white dust, a few accent sparks.
-  vec3 col = mix(vec3(0.55, 0.57, 0.62), uAccent, step(0.9, vSeed));
-  gl_FragColor = vec4(col, alpha * 0.62 * uOpacity);
+  // Mostly subtle silver-slate micro-dust, very rare violet sparks.
+  vec3 col = mix(vec3(0.42, 0.44, 0.50), uAccent, step(0.92, vSeed));
+  gl_FragColor = vec4(col, alpha * 0.28 * uOpacity);
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
 }
 `;
 
@@ -65,7 +67,7 @@ export class Particles extends THREE.Points {
       positions[i * 3 + 0] = r * Math.sin(phi) * Math.cos(theta);
       positions[i * 3 + 1] = r * Math.sin(phi) * Math.sin(theta) * 0.72;
       positions[i * 3 + 2] = r * Math.cos(phi) * 0.85;
-      scales[i] = 1.4 + Math.random() * 5.4;
+      scales[i] = 1.0 + Math.random() * 2.8;
       seeds[i] = Math.random();
     }
 
@@ -103,10 +105,11 @@ export class Particles extends THREE.Points {
     this.material.uniforms.uPixelRatio.value = dpr;
   }
 
-  update(t, dt) {
+  update(t, dt, px = 0, py = 0) {
     this.material.uniforms.uTime.value = t;
-    const speed = this.reducedMotion ? 0.25 : 1;
-    this.rotation.y += dt * 0.016 * speed;
+    const scale = this.reducedMotion ? 0.14 : 1;
+    this.rotation.y = px * 0.08 * scale;
+    this.rotation.x = -py * 0.05 * scale;
   }
 
   dispose() {

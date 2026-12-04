@@ -71,9 +71,10 @@ img { display: block; max-width: 100%; }
   position: fixed; inset: 0; z-index: 1;
   width: 100%; height: 100%;
   pointer-events: none;
-  opacity: 1;
+  opacity: 0;
   transition: opacity 0.55s ease;
 }
+#gl.is-ready { opacity: 1; }
 #gl.is-dimmed { opacity: 0; }
 .noise {
   position: fixed; inset: -50%; z-index: 3; pointer-events: none;
@@ -83,28 +84,26 @@ img { display: block; max-width: 100%; }
 
 main { position: relative; z-index: 2; }
 
-/* CSS-only hero visual when WebGL is unavailable (GPU blocklist etc.) */
+/* Lightweight studio metallic-and-violet fallback while 3D initializes or if WebGL is unavailable */
 .hero__fallback {
-  display: none;
-  position: absolute; top: 50%; right: 8%;
-  width: min(46vw, 34rem); aspect-ratio: 1;
-  transform: translateY(-58%);
-  border-radius: 42% 58% 55% 45% / 48% 42% 58% 52%;
+  display: block;
+  pointer-events: none;
+  position: absolute; top: 50%; right: 10%;
+  width: min(40vw, 29rem); aspect-ratio: 1;
+  transform: translateY(-54%);
+  border-radius: 50%;
   background:
-    radial-gradient(90% 90% at 30% 25%, rgba(139, 92, 246, 0.5), transparent 55%),
-    radial-gradient(100% 100% at 70% 80%, rgba(167, 139, 250, 0.28), transparent 60%),
-    var(--bg-2);
-  filter: blur(2px);
-  opacity: 0.85;
-  animation: blob-drift 14s ease-in-out infinite alternate;
-  will-change: transform, border-radius;
+    radial-gradient(62% 62% at 36% 28%, rgba(255, 255, 255, 0.09), transparent 55%),
+    radial-gradient(74% 74% at 68% 72%, rgba(139, 92, 246, 0.24), transparent 62%),
+    radial-gradient(circle at 50% 50%, rgba(24, 24, 32, 0.92) 38%, rgba(9, 9, 11, 0) 72%);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  box-shadow: inset 0 0 40px rgba(139, 92, 246, 0.14);
+  opacity: 0.78;
+  transition: opacity 0.55s ease;
 }
-html.no-webgl .hero__fallback { display: block; }
+html.webgl-ready .hero__fallback { opacity: 0; }
+html.no-webgl .hero__fallback { display: block; opacity: 0.85; }
 html.no-webgl #gl { display: none; }
-@keyframes blob-drift {
-  from { transform: translateY(-58%) rotate(-4deg) scale(0.97); border-radius: 42% 58% 55% 45% / 48% 42% 58% 52%; }
-  to   { transform: translateY(-56%) rotate(5deg) scale(1.03);  border-radius: 55% 45% 42% 58% / 45% 55% 45% 55%; }
-}
 
 /* ---------- Preloader ---------- */
 .preloader {
@@ -803,6 +802,7 @@ html.no-webgl #gl { display: none; }
 }
 @media (max-width: 760px) {
   .hero { padding-bottom: 4.5rem; }
+  .hero__fallback { top: 34%; right: 50%; width: min(64vw, 17rem); transform: translate(50%, -50%); }
   .hero__foot { flex-direction: row; top: auto; right: auto; left: var(--gutter); bottom: 1.4rem; transform: none; }
   .hero__scroll { writing-mode: horizontal-tb; flex-direction: row; }
   .hero__scroll-line { width: 42px; height: 1px; }

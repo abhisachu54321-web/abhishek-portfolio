@@ -54,18 +54,77 @@ const boot = () => {
     },
   };
 
-  // Lift the preloader immediately once critical UI & hero content are ready
-  // so the user never waits on WebGL/Three.js initialization.
+  // The loader follows app boot, font readiness, and the first painted frame.
+  // WebGL and below-the-fold images stay outside this critical path.
   const preloader = document.getElementById('preloader');
-  if (preloader) preloader.remove();
+  const count = document.getElementById('preloader-count');
+  const bar = document.getElementById('preloader-bar');
+  if (preloader) {
+    let progress = 0;
+    let target = 0.6;
+    let lastFrame = performance.now();
+    let frameId = 0;
+    let finished = false;
 
-  if (perf.reducedMotion) {
+    const renderProgress = () => {
+      const pct = Math.round(progress * 100);
+      if (count) count.textContent = String(pct).padStart(3, '0');
+      if (bar) bar.style.transform = `scaleX(${progress})`;
+    };
+
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      if (frameId) cancelAnimationFrame(frameId);
+      progress = 1;
+      renderProgress();
+      preloader.classList.add('is-done');
+      window.setTimeout(() => preloader.remove(), perf.reducedMotion ? 0 : 650);
+      if (perf.reducedMotion) gsap.set('[data-intro]', { clearProps: 'all' });
+      else playIntro();
+      requestAnimationFrame(() => ScrollTrigger.refresh());
+    };
+
+    const animateProgress = (now) => {
+      const dt = Math.min((now - lastFrame) / 1000, 0.1);
+      lastFrame = now;
+      progress += (target - progress) * (1 - Math.exp(-10 * dt));
+      if (Math.abs(target - progress) < 0.001) progress = target;
+      renderProgress();
+      if (progress === target) {
+        if (target === 1) finish();
+        else frameId = 0;
+        return;
+      }
+      frameId = requestAnimationFrame(animateProgress);
+    };
+
+    frameId = requestAnimationFrame(animateProgress);
+    document.fonts.ready.then(() => {
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        target = 1;
+        if (perf.reducedMotion) {
+          progress = 1;
+          finish();
+        } else if (!frameId) {
+          lastFrame = performance.now();
+          frameId = requestAnimationFrame(animateProgress);
+        }
+      }));
+    });
+    window.setTimeout(() => {
+      if (!finished) {
+        target = 1;
+        progress = 1;
+        finish();
+      }
+    }, 2600);
+  } else if (perf.reducedMotion) {
     gsap.set('[data-intro]', { clearProps: 'all' });
   } else {
     playIntro();
   }
 
-  requestAnimationFrame(() => ScrollTrigger.refresh());
   document.fonts.ready.then(() => ScrollTrigger.refresh());
 
   // --- Deferred 3D Stage Initialization ----------------------------------

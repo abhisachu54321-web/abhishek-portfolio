@@ -58,28 +58,49 @@ export function initReveals(perf) {
       });
   });
 
-  // Pause the marquee's CSS animation while it's off-screen.
+  // Run the marquee's frame loop only while it is near the viewport.
   const track = document.getElementById('marquee-track');
-  if (track) {
+  if (track && !reduced) {
     const marquee = track.parentElement;
     const dup = track.querySelector('span');
-    if (dup && !reduced) track.appendChild(dup.cloneNode(true)); // seamless loop needs 2x
+    if (dup) track.appendChild(dup.cloneNode(true)); // seamless loop needs 2x
     track.style.animation = 'none';
-    let offset = 0, last = performance.now(), running = true;
-    const width = () => (dup ? dup.getBoundingClientRect().width : 0);
+    let offset = 0;
+    let last = 0;
+    let segmentWidth = dup?.getBoundingClientRect().width ?? 0;
+    let frameId = 0;
+    let running = false;
+
     const step = (now) => {
-      requestAnimationFrame(step);
-      if (!running) { last = now; return; }
       const dt = Math.min((now - last) / 1000, 0.1);
       last = now;
       offset -= dt * 62; // px per second — time based, refresh-rate agnostic
-      const w = width();
-      if (w > 0 && -offset >= w) offset += w;
+      if (segmentWidth > 0 && -offset >= segmentWidth) offset += segmentWidth;
       track.style.transform = `translate3d(${offset}px,0,0)`;
+      if (running) frameId = requestAnimationFrame(step);
     };
-    new IntersectionObserver(([e]) => { running = e.isIntersecting; }, { rootMargin: '10%' })
-      .observe(marquee);
-    requestAnimationFrame(step);
+
+    const start = () => {
+      if (running) return;
+      running = true;
+      last = performance.now();
+      frameId = requestAnimationFrame(step);
+    };
+    const stop = () => {
+      running = false;
+      if (frameId) cancelAnimationFrame(frameId);
+      frameId = 0;
+    };
+
+    const observer = new IntersectionObserver(([entry]) => {
+      if (entry.isIntersecting) start();
+      else stop();
+    }, { rootMargin: '10%' });
+    observer.observe(marquee);
+
+    if (dup && 'ResizeObserver' in window) {
+      new ResizeObserver(() => { segmentWidth = dup.getBoundingClientRect().width; }).observe(dup);
+    }
   }
 }
 
